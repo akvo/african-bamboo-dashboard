@@ -9,21 +9,116 @@ from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.test import SimpleTestCase
 from openpyxl import Workbook
+from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.table import Table
 
-SPECIES_HEADER = ["Yushania ", "Milletia ", "Hegenia", "Mulberry", "Total"]
-SURVIVAL_HEADER = ["farmer_name", "farmer_id", "date_monitoring"] + [
-    f"total_{kind}_{suffix}"
-    for suffix in ("ya", "mf", "ha", "mam", "all")
-    for kind in ("planted", "survived")
+FILE = "AB_Akvo_Master_Data.xlsx"
+SUFFIXES = ["yushania", "millettia", "hagenia", "morus"]
+
+LISTS = [
+    ["species_code", "display_name", "common_name", "column_suffix"],
+    ["YA", "Yushania alpina", "Highland bamboo", "yushania"],
+    ["MF", "Millettia ferruginea", "Birbira", "millettia"],
+    ["HA", "Hagenia abyssinica", "Kosso", "hagenia"],
+    ["MAM", "Morus alba", "Mulberry", "morus"],
+]
+COHORTS_H = ["cohort_id", "planting_year", "area_for_kpi_ha"]
+PLANT_H = (
+    [
+        "plot_id",
+        "farmer_id",
+        "id_status",
+        "cohort_id",
+        "gender",
+        "plot_size_ha",
+    ]
+    + [f"seedlings_{s}" for s in SUFFIXES]
+    + ["planting_start_date", "planting_end_date"]
+)
+SURV_H = (
+    ["visit_id", "farmer_id", "plot_id", "date_monitoring", "include_in_kpi"]
+    + [f"{k}_{s}" for s in SUFFIXES for k in ("planted", "survived")]
+    + ["planted_all", "survived_all"]
+)
+CARBON_H = [
+    "metric_id",
+    "value",
+    "period_start",
+    "period_end",
+    "dashboard_label",
 ]
 
 
-def visit(name, farmer_id, day, planted, survived):
-    """One survival visit; the four species split the totals evenly."""
-    row = [name, farmer_id, datetime.datetime(2026, 6, day)]
-    for _ in range(4):
+def plant(plot, farmer, cohort, gender, size, seeds, status="Confirmed"):
+    return (
+        [plot, farmer, status, cohort, gender, size]
+        + list(seeds)
+        + [None, None]
+    )
+
+
+def visit(vid, farmer, mday, planted, survived, include="Yes"):
+    """One survival visit; species split the totals evenly."""
+    row = [vid, farmer, None, datetime.datetime(2026, 6, mday), include]
+    for _ in SUFFIXES:
         row += [planted / 4, survived / 4]
-    return row + [str(planted), str(survived)]
+    return row + [planted, survived]
+
+
+def base():
+    """A tiny master workbook whose KPIs are exact: 20.6 ha, 4 plots,
+    seedlings 100/78/78/232, 2 monitored plots, 85% survival."""
+    return {
+        "Lists": (LISTS[0], LISTS[1:], None),
+        "Cohorts": (
+            COHORTS_H,
+            [["C-2024", 2024, 20], ["C-2025", 2025, 0.6]],
+            "tblCohorts",
+        ),
+        "Plantings": (
+            PLANT_H,
+            [
+                plant("PLT001", "AB001", "C-2024", "M", None, (10, 1, 1, 10)),
+                plant("PLT002", "AB002", "C-2024", "F", None, (10, 1, 1, 10)),
+                plant(
+                    "PLT003", "AB003", "C-2025", "M", 0.2, (40, 38, 38, 106)
+                ),
+                plant(
+                    "PLT004",
+                    "AB004",
+                    "C-2025",
+                    None,
+                    0.4,
+                    (40, 38, 38, 106),
+                    "Provisional",
+                ),
+            ],
+            "tblPlantings",
+        ),
+        "Survival_Visits": (
+            SURV_H,
+            [
+                visit("V1", "AB001", 1, 100, 10),  # superseded
+                visit("V2", "AB001", 20, 100, 90),  # latest for AB001
+                visit("V3", "AB002", 5, 100, 80),
+                visit("V4", "AB999", 9, 100, 0, "No"),  # excluded
+            ],
+            "tblSurvival",
+        ),
+        "Carbon": (
+            CARBON_H,
+            [
+                [
+                    "VCU_EST_TOTAL",
+                    14404611.44,
+                    datetime.datetime(2024, 8, 1),
+                    datetime.datetime(2064, 7, 31),
+                    "Estimated",
+                ]
+            ],
+            "tblCarbon",
+        ),
+    }
 
 
 class BuildPlantingKpisCommandTest(SimpleTestCase):
@@ -33,99 +128,48 @@ class BuildPlantingKpisCommandTest(SimpleTestCase):
     def tearDown(self):
         shutil.rmtree(self.dir)
 
-    def _save(self, name, sheets):
+    def _save(self, sheets, name=FILE):
         wb = Workbook()
         wb.remove(wb.active)
-        for title, rows in sheets.items():
+        for title, (header, rows, table) in sheets.items():
             ws = wb.create_sheet(title)
+            ws.append(header)
             for row in rows:
                 ws.append(row)
-        wb.save(os.path.join(self.dir, name))
+            if table:
+                last = get_column_letter(len(header))
+                ws.add_table(
+                    Table(displayName=table, ref=f"A1:{last}{len(rows) + 1}")
+                )
+        path = os.path.join(self.dir, name)
+        wb.save(path)
+        return path
 
-    def _er_model(self, name, total):
-        rows = [[None] * 19 for _ in range(4)]
-        rows[0][11] = "Vintage period"
-        rows[1][11] = "1-Aug-2024 to 31-Dec-2024"
-        rows[2][11] = "1-Jan-2025 to 31-Jul-2064"
-        rows[3][11], rows[3][18] = "Total ", total
-        self._save(name, {"Net GHG Benefit": rows})
+    def _run(self, sheets, name=FILE, allow=True, baseline=None):
+        path = self._save(sheets, name)
+        out, err = StringIO(), StringIO()
+        call_command(
+            "build_planting_kpis",
+            path,
+            allow_large_change=allow,
+            baseline=baseline,
+            stdout=out,
+            stderr=err,
+        )
+        return json.loads(out.getvalue()), err.getvalue()
 
-    def _fixtures(self):
-        # No plot size column: area from the _20ha in the name. The
-        # Total column is ignored, blank rows are padding.
-        self._save(
-            "AB_Planting_2024_20ha.xlsx",
-            {
-                "Seedling distrbution-Hula": [
-                    ["First Name"] + SPECIES_HEADER,
-                    ["Girja", 10, 1, 1, 10, 999],
-                    [None, None, None, None, None, None],
-                ],
-                "Seedling distrbution-Bursa": [
-                    ["First Name"] + SPECIES_HEADER,
-                    ["Rodu", 10, 1, 1, 10, None],
-                ],
-                "Survival checklist-Hula": [["ignored"], ["x"]],
-            },
-        )
-        self._save(
-            "AB_Planting_2025_100ha.xlsx",
-            {
-                "Seedling distrbution-Hula": [
-                    ["First Name", "Plot size"] + SPECIES_HEADER,
-                    ["Majora", 0.2, 40, 38, 38, 106, None],
-                    ["Kia", 0.4, 40, 38, 38, 106, None],
-                ],
-            },
-        )
-        # Older survival file and ER model are superseded.
-        self._save(
-            "AB_Survival_Monitoring_2025.xlsx",
-            {
-                "Seedling Survival Monitoring": [
-                    SURVIVAL_HEADER,
-                    visit("Old", "AB00009", 1, 100, 1),
-                ]
-            },
-        )
-        self._save(
-            "AB_Survival_Monitoring_2026.xlsx",
-            {
-                "Seedling Survival Monitoring": [
-                    SURVIVAL_HEADER,
-                    visit("Test ", "Test", 9, 100, 0),
-                    # Same farmer three ways; the latest visit counts.
-                    visit("Abebe", "AB 00351", 1, 100, 10),
-                    visit("Abebe", "ABOO351", 20, 100, 90),
-                    visit("Abebe", "00351", 5, 100, 50),
-                    # A sixth digit is cut; of a same-day pair the
-                    # first visit counts.
-                    visit("Kia", "AB003521", 3, 100, 80),
-                    visit("Kia", "AB00352", 3, 100, 0),
-                ]
-            },
-        )
-        self._er_model("AB_ER_Model_2025.xlsx", 1)
-        self._er_model("AB_ER_Model_2026.xlsx", 14404611.44)
-
-    def _run(self):
-        out = StringIO()
-        call_command("build_planting_kpis", self.dir, stdout=out)
-        return json.loads(out.getvalue())
-
-    def test_builds_figures_from_the_file_set(self):
-        self._fixtures()
-        data = self._run()
+    def test_reproduces_the_oracle(self):
+        data, _ = self._run(base())
         self.assertEqual(data["planting_years"], [2024, 2025])
         self.assertEqual(data["plots"], 4)
         self.assertEqual(data["hectares"], 20.6)
         self.assertEqual(
             [(s["name"], s["seedlings"]) for s in data["species"]],
             [
-                ("Yushania alpina (highland bamboo)", 100),
+                ("Yushania alpina", 100),
                 ("Millettia ferruginea", 78),
                 ("Hagenia abyssinica", 78),
-                ("Morus alba (mulberry)", 232),
+                ("Morus alba", 232),
             ],
         )
         self.assertEqual(data["monitored_plots"], 2)
@@ -141,15 +185,78 @@ class BuildPlantingKpisCommandTest(SimpleTestCase):
             },
         )
 
-    def test_rejects_a_list_without_plot_size_or_area(self):
-        self._fixtures()
-        os.rename(
-            os.path.join(self.dir, "AB_Planting_2024_20ha.xlsx"),
-            os.path.join(self.dir, "AB_Planting_2024.xlsx"),
-        )
-        with self.assertRaisesMessage(CommandError, "no plot size"):
-            self._run()
+    def test_wrong_file_name_stops(self):
+        with self.assertRaisesMessage(CommandError, "must be named"):
+            self._run(base(), name="master.xlsx")
 
-    def test_rejects_an_empty_folder(self):
-        with self.assertRaisesMessage(CommandError, "AB_Planting"):
-            self._run()
+    def test_missing_table_stops(self):
+        sheets = base()
+        header, rows, _ = sheets["Carbon"]
+        sheets["Carbon"] = (header, rows, None)  # drop the table object
+        with self.assertRaisesMessage(CommandError, "Missing Excel table"):
+            self._run(sheets)
+
+    def test_missing_required_column_stops(self):
+        sheets = base()
+        header, rows, table = sheets["Cohorts"]
+        keep = [i for i, h in enumerate(header) if h != "area_for_kpi_ha"]
+        sheets["Cohorts"] = (
+            [header[i] for i in keep],
+            [[r[i] for i in keep] for r in rows],
+            table,
+        )
+        with self.assertRaisesMessage(CommandError, "area_for_kpi_ha"):
+            self._run(sheets)
+
+    def test_large_kpi_change_stops_without_flag(self):
+        baseline = os.path.join(self.dir, "old.json")
+        with open(baseline, "w") as f:
+            json.dump({"hectares": 100, "plots": 4, "species": []}, f)
+        with self.assertRaisesMessage(CommandError, "hectares moved"):
+            self._run(base(), allow=False, baseline=baseline)
+
+    def test_allow_large_change_overrides(self):
+        baseline = os.path.join(self.dir, "old.json")
+        with open(baseline, "w") as f:
+            json.dump({"hectares": 100, "plots": 4, "species": []}, f)
+        data, _ = self._run(base(), allow=True, baseline=baseline)
+        self.assertEqual(data["hectares"], 20.6)
+
+    def test_too_many_bad_rows_stops(self):
+        sheets = base()
+        header, rows, table = sheets["Plantings"]
+        rows = rows + [rows[2]]  # a 5th row duplicating PLT003 = 20% > 10%
+        sheets["Plantings"] = (header, rows, table)
+        with self.assertRaisesMessage(CommandError, "rows failed"):
+            self._run(sheets)
+
+    def test_drops_bad_row_and_keeps_rest(self):
+        sheets = base()
+        header, rows, table = sheets["Plantings"]
+        pad = [
+            plant(f"PLTX{i}", "ABX", "C-2025", "M", 0.2, (0, 0, 0, 0))
+            for i in range(10)
+        ]
+        rows = rows + pad + [rows[2]]  # dup PLT003; 1 of 15 = under 10%
+        sheets["Plantings"] = (header, rows, table)
+        data, err = self._run(sheets)
+        self.assertEqual(data["plots"], 14)
+        self.assertIn("duplicate plot_id", err)
+
+    def test_drops_survived_over_planted(self):
+        sheets = base()
+        header, rows, table = sheets["Survival_Visits"]
+        rows = list(rows)
+        pad = [visit(f"P{i}", f"ABP{i}", 2, 100, 50) for i in range(10)]
+        bad = visit("VBAD", "ABZ", 7, 10, 99)  # survived > planted
+        sheets["Survival_Visits"] = (header, rows + pad + [bad], table)
+        data, err = self._run(sheets)
+        self.assertIn("survived > planted", err)
+        # AB001 + AB002 + 10 padded farmers; the bad visit is dropped.
+        self.assertEqual(data["monitored_plots"], 12)
+
+    def test_flags_provisional_and_blank_gender_but_keeps(self):
+        data, err = self._run(base())
+        self.assertEqual(data["plots"], 4)  # PLT004 kept despite both flags
+        self.assertIn("provisional id", err)
+        self.assertIn("gender not M/F", err)

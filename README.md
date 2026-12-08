@@ -142,20 +142,52 @@ stopped too: `docker compose --profile kobo-mock down`.
 
 ## Planting & Carbon Figures
 
-The Planting & carbon tab reads `frontend/src/data/planting.json`,
-rebuilt from the client's workbooks by the rules in
-`AB_KPI_Guidance_AKVO.docx`. When a new year's files arrive, put the
-whole set in `storage/planting/` (git-ignored) and regenerate:
+The Planting & carbon tab reads `frontend/src/data/planting.json`, an
+aggregate (no personal data) rebuilt from AB's single master workbook
+`AB_Akvo_Master_Data.xlsx`. That workbook is the agreed interface between
+AB and Akvo — AB keeps it in a fixed shape (four named Excel tables) and
+emails the whole file whenever the dashboard needs updating. The full
+contract is in [`docs/v31_planting_kpis_from_master_workbook_plan.md`](docs/v31_planting_kpis_from_master_workbook_plan.md).
 
-```bash
-docker compose exec -T backend python manage.py build_planting_kpis \
-  /app/storage/planting > frontend/src/data/planting.json
-```
+### Refreshing the figures (every 3–6 months)
 
-Every `AB_Planting_<year>_<NN>ha.xlsx` adds up; only the latest
-`AB_Survival_Monitoring_<year>.xlsx` and `AB_ER_Model_<year>.xlsx`
-count. A list without a plot size column counts at the `NN` hectares in
-its name. Review the JSON diff and commit it with the release.
+When AB sends a new workbook:
+
+1. **Drop the file into `storage/`**, keeping its exact name
+   `AB_Akvo_Master_Data.xlsx`. `STORAGE_PATH` (default `./storage`) is a
+   persistent, git-ignored volume, so the file — which holds personal
+   data (farmer names, phones, GPS) — never enters git and survives
+   restarts.
+
+2. **Regenerate** `planting.json` (the command reads the workbook from
+   `STORAGE_PATH` by default):
+
+   ```bash
+   docker compose exec -T backend python manage.py build_planting_kpis \
+     > frontend/src/data/planting.json
+   ```
+
+   The validation report (dropped and flagged rows) prints to stderr.
+   To read a copy elsewhere, pass its path as an argument.
+
+3. **Review the JSON diff** and the stderr report, commit `planting.json`
+   with the release, verify on staging, then promote to production. Each
+   run **replaces** all figures; it is a snapshot, not an append.
+
+### What the command checks
+
+It recomputes every KPI from the tables (never from AB's typed totals) and
+validates per the spec:
+
+- **Stops the run** (keeping the last good `planting.json`) on a missing
+  table or required column, more than 10% of a table's rows failing, or a
+  KPI swinging more than 25% from the committed file. Rerun with
+  `--allow-large-change` when a big jump is expected (e.g. a new cohort).
+- **Drops and reports** rows with a broken KPI value (duplicate key,
+  `survived > planted`, future date, out-of-range plot size, unknown
+  cohort).
+- **Warns but keeps** rows with gaps that don't corrupt a KPI (provisional
+  IDs, blank gender, a survival visit with no matching plot).
 
 ## Access to Finance Data
 

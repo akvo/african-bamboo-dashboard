@@ -1,213 +1,410 @@
 import datetime
-import glob
 import json
 import os
-import re
 import zipfile
-from collections import Counter
 
+from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 
-# Rules from AB_KPI_Guidance_AKVO.docx. Header prefix in the planting
-# lists (lowercased, files misspell some), Kobo column suffix in the
-# survival export, display name.
-SPECIES = [
-    ("yushania", "ya", "Yushania alpina (highland bamboo)"),
-    ("millet", "mf", "Millettia ferruginea"),
-    ("hegenia", "ha", "Hagenia abyssinica"),
-    ("mulberry", "mam", "Morus alba (mulberry)"),
-]
-PLANTING_SHEET = "seedling distrbution"
-SURVIVAL_SHEET = "Seedling Survival Monitoring"
-ER_SHEET = "Net GHG Benefit"
+# The one file the script reads, and the four Excel tables in it (spec:
+# Akvo Data Interface Spec). Tables are found by name, never by position.
+FILE_NAME = "AB_Akvo_Master_Data.xlsx"
+TABLES = {
+    "tblCohorts": "Cohorts",
+    "tblPlantings": "Plantings",
+    "tblSurvival": "Survival_Visits",
+    "tblCarbon": "Carbon",
+}
+# Required columns per table; a missing one is a file-level stop.
+REQUIRED = {
+    "tblCohorts": ["cohort_id", "planting_year", "area_for_kpi_ha"],
+    "tblPlantings": ["plot_id", "cohort_id"],  # + seedlings_<suffix>
+    "tblSurvival": [
+        "visit_id",
+        "farmer_id",
+        "plot_id",
+        "date_monitoring",
+        "include_in_kpi",
+        "planted_all",
+        "survived_all",
+    ],
+    "tblCarbon": [
+        "metric_id",
+        "value",
+        "period_start",
+        "period_end",
+    ],
+}
+CARBON_METRIC = "VCU_EST_TOTAL"
+MAX_ROW_FAIL = 0.10  # file-level stop above this share of dropped rows
+MAX_KPI_CHANGE = 0.25  # file-level stop above this KPI swing vs baseline
 
 
 def number(value):
-    if value is None or (isinstance(value, str) and not value.strip()):
-        return 0
-    return float(value)
+    """A numeric cell as float; blank and non-numeric count as 0."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    return 0.0
 
 
-def year_of(path):
-    return int(re.search(r"_(\d{4})", os.path.basename(path)).group(1))
+def day(value):
+    """A date cell as a datetime.date, or None if it is not a date."""
+    if isinstance(value, datetime.datetime):
+        return value.date()
+    if isinstance(value, datetime.date):
+        return value
+    return None
 
 
-def latest(paths, pattern):
-    if not paths:
-        raise CommandError(f"No {pattern} file found")
-    return max(paths, key=year_of)
+def iso(value):
+    d = day(value)
+    return d.isoformat() if d else None
 
 
-def open_workbook(path):
-    try:
-        return load_workbook(path, read_only=True, data_only=True)
-    except (OSError, zipfile.BadZipFile, InvalidFileException) as e:
-        raise CommandError(f"Cannot open {path}: {e}")
+class Drop(Exception):
+    """A row-level failure: drop the row and report column + reason."""
 
-
-def read_planting(path):
-    """Plots, hectares and seedlings per species of one planting list.
-
-    Without a plot size column the list's area comes from the
-    ``_NNha`` part of its file name.
-    """
-    sheets = [
-        ws
-        for ws in open_workbook(path).worksheets
-        if ws.title.lower().startswith(PLANTING_SHEET)
-    ]
-    if not sheets:
-        raise CommandError(f"{path}: no 'Seedling distrbution' sheet")
-    plots, area, has_plot_size = 0, 0.0, False
-    seedlings = {name: 0 for _, _, name in SPECIES}
-    for ws in sheets:
-        rows = ws.iter_rows(values_only=True)
-        header = [str(h or "").strip().lower() for h in next(rows, ())]
-        columns = {}
-        for prefix, _, name in SPECIES:
-            match = [i for i, h in enumerate(header) if h.startswith(prefix)]
-            if len(match) != 1:
-                where = f"{path} '{ws.title}'"
-                raise CommandError(f"{where}: no single '{prefix}' column")
-            columns[name] = match[0]
-        size = header.index("plot size") if "plot size" in header else None
-        has_plot_size = has_plot_size or size is not None
-        for row in rows:
-            row = tuple(row) + (None,) * len(header)
-            # A farmer row has a first name; the rest are blank padding.
-            if row[0] is None or not str(row[0]).strip():
-                continue
-            plots += 1
-            for name, i in columns.items():
-                seedlings[name] += number(row[i])
-            if size is not None:
-                area += number(row[size])
-    if not has_plot_size:
-        match = re.search(r"_(\d+(?:\.\d+)?)ha", os.path.basename(path))
-        if not match:
-            raise CommandError(
-                f"{path}: no plot size column and no _NNha in the file name"
-            )
-        area = float(match.group(1))
-    return plots, area, seedlings
-
-
-def farmer_key(value):
-    """AB plus five digits; IDs are typed with spaces, O for 0,
-    without the AB prefix or with a sixth digit. Cutting to the first
-    five is the rule that reproduces the guidance's 264 plots, though
-    it merges AB002551 into 255 (to confirm with the client)."""
-    text = re.sub(r"\s+", "", str(value or "")).upper().replace("O", "0")
-    digits = re.sub(r"\D", "", text)[:5]
-    return f"AB{int(digits):05d}" if digits else text
-
-
-def read_survival(path):
-    ws = open_workbook(path)[SURVIVAL_SHEET]
-    rows = ws.iter_rows(values_only=True)
-    header = next(rows)
-    visits = {}
-    for row in rows:
-        visit = dict(zip(header, row))
-        name = str(visit["farmer_name"] or "").strip().lower()
-        if name == "test" or visit["date_monitoring"] is None:
-            continue
-        key = farmer_key(visit["farmer_id"])
-        # Of two visits on the same day the first counts.
-        if (
-            key not in visits
-            or visit["date_monitoring"] > visits[key]["date_monitoring"]
-        ):
-            visits[key] = visit
-
-    def rate(suffix):
-        kept = visits.values()
-        planted = sum(number(v[f"total_planted_{suffix}"]) for v in kept)
-        survived = sum(number(v[f"total_survived_{suffix}"]) for v in kept)
-        return round(100 * survived / planted, 1)
-
-    up_to = max(v["date_monitoring"] for v in visits.values())
-    return {
-        "rate": rate("all"),
-        "plots": len(visits),
-        "up_to": up_to.date().isoformat(),
-        "species": {name: rate(suffix) for _, suffix, name in SPECIES},
-    }
-
-
-def read_carbon(path):
-    """Total VCU issuance from Table 2 (vintage rows then a Total row
-    in column L, issuance in column S)."""
-    ws = open_workbook(path)[ER_SHEET]
-    vintages = []
-    for row in ws.iter_rows(min_col=12, max_col=19):
-        label = str(row[0].value or "").strip()
-        if label.lower() == "total" and vintages:
-            start = vintages[0].split(" to ")[0]
-            end = vintages[-1].split(" to ")[1]
-            return {
-                "tco2e": round(row[7].value),
-                "period_start": parse_day(start),
-                "period_end": parse_day(end),
-            }
-        if " to " in label:
-            vintages.append(label)
-    raise CommandError(f"{path}: no Table 2 Total row in '{ER_SHEET}'")
-
-
-def parse_day(text):
-    return datetime.datetime.strptime(text, "%d-%b-%Y").date().isoformat()
+    def __init__(self, column, reason):
+        self.column = column
+        self.reason = reason
 
 
 class Command(BaseCommand):
     help = (
-        "Print the Planting & carbon figures as JSON, rebuilt from the "
-        "workbooks in DIR: every AB_Planting_<year>_<NN>ha.xlsx, the "
-        "latest AB_Survival_Monitoring_<year>.xlsx and the latest "
-        "AB_ER_Model_<year>.xlsx. Redirect the output to "
-        "frontend/src/data/planting.json."
+        "Rebuild the Planting & carbon figures as JSON from the single "
+        f"master workbook {FILE_NAME}. With no PATH it loads that file "
+        "from STORAGE_PATH (the persistent storage volume), where the AB "
+        "data owner's emailed file is dropped; PATH overrides. Reads the "
+        "four named tables tblCohorts, tblPlantings, tblSurvival and "
+        "tblCarbon. Dropped and flagged rows are reported on stderr; "
+        "redirect stdout to frontend/src/data/planting.json. A KPI swing "
+        "over 25% vs the committed file stops the run unless "
+        "--allow-large-change is given."
     )
 
     def add_arguments(self, parser):
-        parser.add_argument("dir")
+        parser.add_argument(
+            "path",
+            nargs="?",
+            default=None,
+            help=f"The workbook (default: {FILE_NAME} under STORAGE_PATH).",
+        )
+        parser.add_argument(
+            "--allow-large-change",
+            action="store_true",
+            help="Publish even if a KPI moves more than 25%.",
+        )
+        parser.add_argument(
+            "--baseline",
+            default=None,
+            help="planting.json to compare against (default: the "
+            "committed frontend copy).",
+        )
+
+    # -- reading -----------------------------------------------------
+
+    def open(self, path):
+        if path is None:
+            path = os.path.join(settings.STORAGE_PATH, FILE_NAME)
+        if os.path.basename(path) != FILE_NAME:
+            raise CommandError(f"File must be named {FILE_NAME}")
+        try:
+            # Not read_only: table objects are needed to find data by
+            # table name. The file is small.
+            return load_workbook(path, data_only=True)
+        except (OSError, zipfile.BadZipFile, InvalidFileException) as e:
+            raise CommandError(f"Cannot open {path}: {e}")
+
+    def read_table(self, wb, name):
+        sheet = TABLES[name]
+        if sheet not in wb.sheetnames:
+            raise CommandError(f"Missing tab '{sheet}' for {name}")
+        ws = wb[sheet]
+        table = ws.tables.get(name)
+        if table is None:
+            raise CommandError(f"Missing Excel table {name} on '{sheet}'")
+        cells = ws[table.ref]
+        header = [c.value for c in cells[0]]
+        for col in REQUIRED[name]:
+            if col not in header:
+                raise CommandError(f"{name}: missing column '{col}'")
+        return header, [
+            dict(zip(header, [c.value for c in row])) for row in cells[1:]
+        ]
+
+    def read_species(self, wb):
+        """(column_suffix, display_name) per species, from the Lists tab,
+        in sheet order. Names come from the file, not from code."""
+        ws = wb["Lists"]
+        rows = ws.iter_rows(values_only=True)
+        header = list(next(rows))
+        code = header.index("species_code")
+        name = header.index("display_name")
+        suffix = header.index("column_suffix")
+        species = [
+            (r[suffix], r[name]) for r in rows if r[code] not in (None, "")
+        ]
+        if not species:
+            raise CommandError("Lists: no species rows")
+        return species
+
+    # -- validation helpers ------------------------------------------
+
+    def check_future(self, row, columns):
+        today = datetime.date.today()
+        for col in columns:
+            d = day(row.get(col))
+            if d and d > today:
+                raise Drop(col, "date in the future")
+
+    def check_survived(self, row, suffixes):
+        for s in suffixes:
+            planted = row.get(f"planted_{s}")
+            survived = row.get(f"survived_{s}")
+            if number(survived) > number(planted):
+                raise Drop(f"survived_{s}", "survived > planted")
+
+    # -- build -------------------------------------------------------
 
     def handle(self, *args, **options):
-        def find(pattern):
-            return glob.glob(os.path.join(options["dir"], pattern))
+        wb = self.open(options["path"])
+        species = self.read_species(wb)
+        suffixes = [s for s, _ in species]
+        cohorts = self.read_table(wb, "tblCohorts")[1]
+        plantings = self.read_table(wb, "tblPlantings")[1]
+        survival = self.read_table(wb, "tblSurvival")[1]
+        carbon = self.read_table(wb, "tblCarbon")[1]
 
-        planting = sorted(find("AB_Planting_*.xlsx"))
-        if not planting:
-            raise CommandError("No AB_Planting_*.xlsx file found")
-        survival = read_survival(
-            latest(find("AB_Survival_Monitoring_*.xlsx"), "survival")
+        for col in (f"seedlings_{s}" for s in suffixes):
+            if col not in (plantings[0] if plantings else {}):
+                raise CommandError(f"tblPlantings: missing column '{col}'")
+
+        self.dropped = []  # (table, key, column, reason)
+        self.warnings = []  # (table, key, note)
+        self.counts = {}  # table -> row count seen
+
+        cohort_rows = self.valid_cohorts(cohorts)
+        cohort_ids = {c["cohort_id"] for c in cohort_rows}
+        planting_rows = self.valid_plantings(plantings, cohort_ids, suffixes)
+        survival_rows = self.valid_survival(survival, suffixes)
+        carbon_row = self.pick_carbon(carbon)
+
+        self.stop_if_too_many_dropped()
+
+        data = self.compute(
+            cohort_rows, planting_rows, survival_rows, carbon_row, species
         )
-        carbon = read_carbon(latest(find("AB_ER_Model_*.xlsx"), "ER model"))
+        self.guard_large_change(data, options)
+        self.report(data)
+        self.stdout.write(json.dumps(data, indent=2))
 
-        plots, hectares, seedlings = 0, 0.0, Counter()
-        for path in planting:
-            p, area, counts = read_planting(path)
-            plots += p
-            hectares += area
-            seedlings.update(counts)
+    # -- per-table validation ----------------------------------------
 
-        years = [year_of(p) for p in planting]
-        data = {
+    def valid_cohorts(self, rows):
+        kept, seen = [], set()
+        rows = [r for r in rows if r.get("cohort_id")]
+        self.counts["tblCohorts"] = len(rows)
+        for r in rows:
+            key = r["cohort_id"]
+            try:
+                if key in seen:
+                    raise Drop("cohort_id", "duplicate cohort_id")
+                seen.add(key)
+                if number(r.get("area_for_kpi_ha")) < 0:
+                    raise Drop("area_for_kpi_ha", "negative area")
+            except Drop as d:
+                self.dropped.append(("tblCohorts", key, d.column, d.reason))
+                continue
+            kept.append(r)
+        return kept
+
+    def valid_plantings(self, rows, cohort_ids, suffixes):
+        kept, seen = [], set()
+        rows = [r for r in rows if r.get("plot_id")]
+        self.counts["tblPlantings"] = len(rows)
+        for r in rows:
+            key = r["plot_id"]
+            try:
+                if key in seen:
+                    raise Drop("plot_id", "duplicate plot_id")
+                seen.add(key)
+                if r.get("cohort_id") not in cohort_ids:
+                    raise Drop("cohort_id", "cohort_id not in tblCohorts")
+                for s in suffixes:
+                    if number(r.get(f"seedlings_{s}")) < 0:
+                        raise Drop(f"seedlings_{s}", "negative seedlings")
+                size = r.get("plot_size_ha")
+                if size is not None and not (0 < number(size) <= 5):
+                    raise Drop("plot_size_ha", "plot_size_ha outside (0, 5]")
+                self.check_future(
+                    r, ["planting_start_date", "planting_end_date"]
+                )
+            except Drop as d:
+                self.dropped.append(("tblPlantings", key, d.column, d.reason))
+                continue
+            self.warn_planting(r, key)
+            kept.append(r)
+        return kept
+
+    def warn_planting(self, r, key):
+        if str(r.get("id_status") or "").strip() == "Provisional":
+            self.warnings.append(("tblPlantings", key, "provisional id"))
+        if not str(r.get("gender") or "").strip() in ("M", "F"):
+            self.warnings.append(("tblPlantings", key, "gender not M/F"))
+
+    def valid_survival(self, rows, suffixes):
+        kept, seen = [], set()
+        rows = [r for r in rows if r.get("visit_id")]
+        self.counts["tblSurvival"] = len(rows)
+        for r in rows:
+            key = r["visit_id"]
+            try:
+                if key in seen:
+                    raise Drop("visit_id", "duplicate visit_id")
+                seen.add(key)
+                flag = str(r.get("include_in_kpi") or "").strip()
+                if flag not in ("Yes", "No"):
+                    raise Drop("include_in_kpi", "not Yes/No")
+                self.check_survived(r, suffixes + ["all"])
+                self.check_future(r, ["date_monitoring"])
+            except Drop as d:
+                self.dropped.append(("tblSurvival", key, d.column, d.reason))
+                continue
+            kept.append(r)
+        return self.latest_per_plot(kept)
+
+    def latest_per_plot(self, rows):
+        """Included visits only, keeping the latest date_monitoring per
+        plot_id (per farmer_id while plot_id is blank)."""
+        latest = {}
+        for r in rows:
+            if str(r.get("include_in_kpi")).strip() == "No":
+                continue
+            key = r.get("plot_id") or r.get("farmer_id")
+            held = latest.get(key)
+            if held is None or day(r["date_monitoring"]) > day(
+                held["date_monitoring"]
+            ):
+                latest[key] = r
+        return list(latest.values())
+
+    def pick_carbon(self, rows):
+        for r in rows:
+            if r.get("metric_id") == CARBON_METRIC:
+                if number(r.get("value")) < 0:
+                    raise CommandError(f"{CARBON_METRIC}: negative value")
+                return r
+        raise CommandError(f"tblCarbon: no {CARBON_METRIC} row")
+
+    def stop_if_too_many_dropped(self):
+        for table, total in self.counts.items():
+            bad = sum(1 for d in self.dropped if d[0] == table)
+            if total and bad / total > MAX_ROW_FAIL:
+                raise CommandError(
+                    f"{table}: {bad} of {total} rows failed "
+                    f"(> {int(MAX_ROW_FAIL * 100)}%); file not published"
+                )
+
+    # -- KPIs --------------------------------------------------------
+
+    def compute(self, cohorts, plantings, survival, carbon, species):
+        years = [
+            int(c["planting_year"]) for c in cohorts if c.get("planting_year")
+        ]
+
+        def total(rows, col):
+            return sum(number(r.get(col)) for r in rows)
+
+        def rate(suffix):
+            planted = total(survival, f"planted_{suffix}")
+            survived = total(survival, f"survived_{suffix}")
+            return round(100 * survived / planted, 1) if planted else 0.0
+
+        up_to = max(
+            (day(r["date_monitoring"]) for r in survival), default=None
+        )
+        return {
             "planting_years": [min(years), max(years)],
-            "hectares": round(hectares, 1),
-            "plots": plots,
-            "monitoring_up_to": survival["up_to"],
-            "survival_rate": survival["rate"],
-            "monitored_plots": survival["plots"],
+            "hectares": round(total(cohorts, "area_for_kpi_ha"), 1),
+            "plots": len(plantings),
+            "monitoring_up_to": up_to.isoformat() if up_to else None,
+            "survival_rate": rate("all"),
+            "monitored_plots": len(survival),
             "species": [
                 {
                     "name": name,
-                    "seedlings": int(seedlings[name]),
-                    "survival_rate": survival["species"][name],
+                    "seedlings": int(total(plantings, f"seedlings_{s}")),
+                    "survival_rate": rate(s),
                 }
-                for _, _, name in SPECIES
+                for s, name in species
+                if total(plantings, f"seedlings_{s}") > 0
             ],
-            "carbon": carbon,
+            "carbon": {
+                "tco2e": round(number(carbon["value"])),
+                "period_start": iso(carbon["period_start"]),
+                "period_end": iso(carbon["period_end"]),
+            },
         }
-        self.stdout.write(json.dumps(data, indent=2))
+
+    def guard_large_change(self, data, options):
+        if options["allow_large_change"]:
+            return
+        path = options["baseline"] or os.path.join(
+            settings.BASE_DIR,
+            os.pardir,
+            "frontend",
+            "src",
+            "data",
+            "planting.json",
+        )
+        if not os.path.exists(path):
+            return
+        with open(path) as f:
+            old = json.load(f)
+        checks = {
+            "hectares": data["hectares"],
+            "plots": data["plots"],
+            "survival_rate": data["survival_rate"],
+            "monitored_plots": data["monitored_plots"],
+            "tco2e": data["carbon"]["tco2e"],
+            "seedlings": sum(s["seedlings"] for s in data["species"]),
+        }
+        old_vals = {
+            "hectares": old.get("hectares"),
+            "plots": old.get("plots"),
+            "survival_rate": old.get("survival_rate"),
+            "monitored_plots": old.get("monitored_plots"),
+            "tco2e": old.get("carbon", {}).get("tco2e"),
+            "seedlings": sum(s["seedlings"] for s in old.get("species", [])),
+        }
+        for name, new in checks.items():
+            prev = old_vals.get(name)
+            if prev and abs(new - prev) / prev > MAX_KPI_CHANGE:
+                raise CommandError(
+                    f"{name} moved {prev} -> {new} (> "
+                    f"{int(MAX_KPI_CHANGE * 100)}%); rerun with "
+                    "--allow-large-change to publish"
+                )
+
+    # -- report ------------------------------------------------------
+
+    def report(self, data):
+        w = self.stderr.write
+        w(f"Run {datetime.date.today().isoformat()}")
+        w(
+            f"  hectares={data['hectares']} plots={data['plots']} "
+            f"seedlings={sum(s['seedlings'] for s in data['species'])} "
+            f"survival={data['survival_rate']}% "
+            f"monitored={data['monitored_plots']} "
+            f"carbon={data['carbon']['tco2e']}"
+        )
+        if self.dropped:
+            w(f"Dropped {len(self.dropped)} row(s):")
+            for table, key, col, reason in self.dropped:
+                w(f"  {table} {key}: {col} — {reason}")
+        if self.warnings:
+            w(f"Flagged {len(self.warnings)} row(s) (kept):")
+            for table, key, note in self.warnings:
+                w(f"  {table} {key}: {note}")

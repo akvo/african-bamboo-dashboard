@@ -150,7 +150,7 @@ class BuildPlantingKpisCommandTest(SimpleTestCase):
         out, err = StringIO(), StringIO()
         call_command(
             "build_planting_kpis",
-            path,
+            storage_file=path,
             allow_large_change=allow,
             baseline=baseline,
             stdout=out,
@@ -184,10 +184,6 @@ class BuildPlantingKpisCommandTest(SimpleTestCase):
                 "period_end": "2064-07-31",
             },
         )
-
-    def test_wrong_file_name_stops(self):
-        with self.assertRaisesMessage(CommandError, "must be named"):
-            self._run(base(), name="master.xlsx")
 
     def test_missing_table_stops(self):
         sheets = base()

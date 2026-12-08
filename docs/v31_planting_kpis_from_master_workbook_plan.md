@@ -20,7 +20,7 @@
 ## 1. Context
 
 The Planting & carbon KPIs are built by
-[`build_planting_kpis.py`](../backend/api/v1/v1_odk/management/commands/build_planting_kpis.py)
+[`build_planting_kpis.py`](../backend/api/v1/v1_planting/management/commands/build_planting_kpis.py)
 (shipped in [#64](https://github.com/akvo/african-bamboo-dashboard/pull/64)), which
 stitches together AB's **raw source files** with fragile heuristics: misspelled
 `seedling distrbution` sheets, farmer IDs typed with spaces / `O`-for-`0`, plot area
@@ -53,17 +53,20 @@ Constraints (from the spec and product):
 
 | Topic | Decision |
 |---|---|
-| Reader | Rewrite the existing `build_planting_kpis` command to read the single master workbook (D2) |
+| Reader | `build_planting_kpis` command, reading the single master workbook, moved to its own app `api.v1.v1_planting` — out of `v1_odk` (these figures are not ODK data) (D2) |
 | Validation strictness | Hard-drop a row only on a **KPI-relevant** column; PII / non-KPI blanks warn (D1) |
 | Source file | Dropped under **`STORAGE_PATH`** (the persistent, already-gitignored storage volume); commit only `planting.json` (D3) |
 | Output schema | **Unchanged**; values move: `monitored_plots` 264 → 266 and two species labels lose their parenthetical common name (D4, 1a) |
 | Report | Dropped + flagged rows printed to stderr; stands in for the spec's "email back to AB" |
 | Species names | The `Lists` tab's `display_name` **as written** — bare binomials (decision 1a); not hardcoded, no parenthetical common name |
 
-**Why reuse the command, not a standalone script (D2).** The reader is already a management
-command with a test; repointing it is the smallest diff and keeps the invocation
-(`manage.py build_planting_kpis … > planting.json`) the team knows. It needs the Django env,
-which the local dev already runs under `docker-compose`.
+**Why a management command in its own app (D2).** A management command (not a standalone
+script) keeps the familiar invocation (`manage.py build_planting_kpis … > planting.json`) and
+reuses the Django env the local dev already runs under `docker-compose`. It lives in a new
+app `api.v1.v1_planting` rather than `v1_odk`, because the Planting & carbon figures are not
+ODK/KoboToolbox data; the app carries only the command (no models, URLs or migrations), so a
+future planting model or endpoint has a home. The command name is unchanged, so invocation is
+unaffected by the move.
 
 **Why KPI-relevant validation only (D1).** The spec's literal drop-list includes a
 blank/out-of-list `gender`, but `gender` is PII the dashboard never shows, and 51 rows
@@ -93,9 +96,10 @@ flowchart LR
 
 ## 4. Backend
 
-A rewrite of
-[`backend/api/v1/v1_odk/management/commands/build_planting_kpis.py`](../backend/api/v1/v1_odk/management/commands/build_planting_kpis.py).
-Same app, same command name, same "print JSON to stdout" contract.
+A rewrite of the command, now at
+[`backend/api/v1/v1_planting/management/commands/build_planting_kpis.py`](../backend/api/v1/v1_planting/management/commands/build_planting_kpis.py)
+(new app `api.v1.v1_planting`, registered in `settings.INSTALLED_APPS`). Same command name,
+same "print JSON to stdout" contract.
 
 ### 4.1 Invocation
 
@@ -103,15 +107,16 @@ Same app, same command name, same "print JSON to stdout" contract.
 # Default: reads AB_Akvo_Master_Data.xlsx from STORAGE_PATH
 python manage.py build_planting_kpis > ../frontend/src/data/planting.json
 
-# Or point at any copy:
-python manage.py build_planting_kpis /path/to/AB_Akvo_Master_Data.xlsx \
+# Test with another file in STORAGE_PATH, or an absolute path:
+python manage.py build_planting_kpis --storage-file AB_test.xlsx \
     > ../frontend/src/data/planting.json
 ```
 
-With no argument the command loads the file from `STORAGE_PATH` (where the AB data owner's
-emailed workbook is dropped); an optional positional path overrides it. It opens the file
-once with `openpyxl` (`data_only=True`, already a dependency), writes the JSON to stdout, and
-writes the validation report to stderr so a redirected stdout stays pure JSON.
+By default the command loads `AB_Akvo_Master_Data.xlsx` from `STORAGE_PATH` (where the AB
+data owner's emailed workbook is dropped). `--storage-file` names another file there, or an
+absolute path, for local QA. It opens the file once with `openpyxl` (`data_only=True`,
+already a dependency), writes the JSON to stdout, and writes the validation report to stderr
+so a redirected stdout stays pure JSON.
 
 ### 4.2 Reading the tables
 
@@ -145,7 +150,7 @@ made dynamic.
 
 **File-level — stop, keep the last committed `planting.json`:**
 
-- File missing / unreadable / not named `AB_Akvo_Master_Data.xlsx`.
+- File missing or unreadable at the resolved path.
 - A required table missing, or a required KPI column header missing or renamed.
 - More than 10% of rows in any table fail row checks (a broken paste).
 - Any KPI changes more than 25% versus the committed `planting.json` (flag for a human).
@@ -220,7 +225,7 @@ Verified by recomputing from the workbook on 2026-12-08:
 ## 8. Testing
 
 Rewrite
-[`backend/api/v1/v1_odk/tests/tests_build_planting_kpis_command.py`](../backend/api/v1/v1_odk/tests/tests_build_planting_kpis_command.py)
+[`backend/api/v1/v1_planting/tests/tests_build_planting_kpis_command.py`](../backend/api/v1/v1_planting/tests/tests_build_planting_kpis_command.py)
 to drive the single-workbook reader:
 
 A `base()` helper builds a tiny master workbook **in code** (invented PII, the four named
@@ -231,7 +236,7 @@ binary fixture is committed.
 - **Oracle** (`test_reproduces_the_oracle`): the workbook reproduces its known KPI set,
   including the bare-binomial species names and the carbon block — mirrors the `KPI_Check`
   tab's role.
-- **File-level stops**: wrong file name, missing table object, missing required column, a
+- **File-level stops**: missing table object, missing required column, a
   `> 25%` KPI swing vs a baseline (with `--allow-large-change` overriding it), and `> 10%`
   of rows failing — each raises `CommandError`.
 - **Row-level drops**: duplicate `plot_id` and `survived > planted` — the row is dropped and

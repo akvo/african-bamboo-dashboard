@@ -49,6 +49,7 @@ API_APPS = [
     "api.v1.v1_odk",
     "api.v1.v1_jobs",
     "api.v1.v1_a2f",
+    "api.v1.v1_planting",
 ]
 
 # Add third party apps below

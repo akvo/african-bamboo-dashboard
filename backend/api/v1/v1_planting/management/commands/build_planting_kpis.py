@@ -74,22 +74,22 @@ class Drop(Exception):
 class Command(BaseCommand):
     help = (
         "Rebuild the Planting & carbon figures as JSON from the single "
-        f"master workbook {FILE_NAME}. With no PATH it loads that file "
-        "from STORAGE_PATH (the persistent storage volume), where the AB "
-        "data owner's emailed file is dropped; PATH overrides. Reads the "
-        "four named tables tblCohorts, tblPlantings, tblSurvival and "
-        "tblCarbon. Dropped and flagged rows are reported on stderr; "
-        "redirect stdout to frontend/src/data/planting.json. A KPI swing "
-        "over 25% vs the committed file stops the run unless "
-        "--allow-large-change is given."
+        f"master workbook (default {FILE_NAME}). It is read from "
+        "STORAGE_PATH (the persistent storage volume) where the AB data "
+        "owner's emailed file is dropped; --storage-file names another "
+        "file there, or an absolute path, for testing. Reads the four "
+        "named tables tblCohorts, tblPlantings, tblSurvival and tblCarbon. "
+        "Dropped and flagged rows are reported on stderr; redirect stdout "
+        "to frontend/src/data/planting.json. A KPI swing over 25% vs the "
+        "committed file stops the run unless --allow-large-change is given."
     )
 
     def add_arguments(self, parser):
         parser.add_argument(
-            "path",
-            nargs="?",
-            default=None,
-            help=f"The workbook (default: {FILE_NAME} under STORAGE_PATH).",
+            "--storage-file",
+            default=FILE_NAME,
+            help=f"Workbook to read, under STORAGE_PATH unless an absolute "
+            f"path (default: {FILE_NAME}).",
         )
         parser.add_argument(
             "--allow-large-change",
@@ -105,11 +105,12 @@ class Command(BaseCommand):
 
     # -- reading -----------------------------------------------------
 
-    def open(self, path):
-        if path is None:
-            path = os.path.join(settings.STORAGE_PATH, FILE_NAME)
-        if os.path.basename(path) != FILE_NAME:
-            raise CommandError(f"File must be named {FILE_NAME}")
+    def open(self, storage_file):
+        path = (
+            storage_file
+            if os.path.isabs(storage_file)
+            else os.path.join(settings.STORAGE_PATH, storage_file)
+        )
         try:
             # Not read_only: table objects are needed to find data by
             # table name. The file is small.
@@ -169,7 +170,7 @@ class Command(BaseCommand):
     # -- build -------------------------------------------------------
 
     def handle(self, *args, **options):
-        wb = self.open(options["path"])
+        wb = self.open(options["storage_file"])
         species = self.read_species(wb)
         suffixes = [s for s, _ in species]
         cohorts = self.read_table(wb, "tblCohorts")[1]

@@ -7,10 +7,10 @@
   "plots": 799,
   "monitoring_up_to": "2026-07-25",
   "survival_rate": 90.9,
-  "monitored_plots": 264,
+  "monitored_plots": 266,
   "species": [
     {
-      "name": "Yushania alpina (highland bamboo)",
+      "name": "Yushania alpina",
       "seedlings": 39520,
       "survival_rate": 91.3
     },
@@ -25,7 +25,7 @@
       "survival_rate": 90.8
     },
     {
-      "name": "Morus alba (mulberry)",
+      "name": "Morus alba",
       "seedlings": 74288,
       "survival_rate": 91.6
     }

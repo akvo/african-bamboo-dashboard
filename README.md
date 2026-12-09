@@ -159,16 +159,28 @@ When AB sends a new workbook:
    data (farmer names, phones, GPS) — never enters git and survives
    restarts.
 
-2. **Regenerate** `planting.json` (the command reads the workbook from
-   `STORAGE_PATH` by default):
+2. **Regenerate** `planting.json`. The command reads the workbook from
+   `STORAGE_PATH` and writes the new JSON to **stdout**. Capture it to a
+   temp file and move it into place only if the run succeeds, so a stopped
+   run leaves the last good `planting.json` untouched (never redirect
+   straight onto `planting.json` — the shell would empty it before the
+   command runs):
 
    ```bash
+   # make the current committed file readable inside the container
+   cp frontend/src/data/planting.json storage/planting.prev.json
    docker compose exec -T backend python manage.py build_planting_kpis \
-     > frontend/src/data/planting.json
+     --baseline storage/planting.prev.json > /tmp/planting.json \
+     && mv /tmp/planting.json frontend/src/data/planting.json
    ```
 
-   The validation report (dropped and flagged rows) prints to stderr.
-   To read a copy elsewhere, pass its path as an argument.
+   `--baseline` is the current committed file (copied into `storage/` so
+   the container can read it); the run **stops** if a KPI moves more than
+   25% from it. For a deliberately large change (e.g. a new cohort) drop
+   `--baseline` and pass `--allow-large-change` instead — one of the two
+   is required. `--storage-file NAME` reads a different file under
+   `STORAGE_PATH` (or an absolute path). The validation report (dropped
+   and flagged rows) prints to stderr.
 
 3. **Review the JSON diff** and the stderr report, commit `planting.json`
    with the release, verify on staging, then promote to production. Each
@@ -179,15 +191,19 @@ When AB sends a new workbook:
 It recomputes every KPI from the tables (never from AB's typed totals) and
 validates per the spec:
 
-- **Stops the run** (keeping the last good `planting.json`) on a missing
-  table or required column, more than 10% of a table's rows failing, or a
-  KPI swinging more than 25% from the committed file. Rerun with
-  `--allow-large-change` when a big jump is expected (e.g. a new cohort).
+- **Stops the run** (leaving the last good `planting.json` in place, via
+  the temp-file-then-`mv` step above) on a missing table or required
+  column, more than 10% of a table's rows failing, or — when `--baseline`
+  is given — a KPI swinging more than 25% from it. Use
+  `--allow-large-change` instead of `--baseline` when a big jump is
+  expected (e.g. a new cohort).
 - **Drops and reports** rows with a broken KPI value (duplicate key,
-  `survived > planted`, future date, out-of-range plot size, unknown
+  `survived > planted`, future date, missing/invalid monitoring date on an
+  included visit, a non-numeric figure, out-of-range plot size, unknown
   cohort).
 - **Warns but keeps** rows with gaps that don't corrupt a KPI (provisional
-  IDs, blank gender, a survival visit with no matching plot).
+  IDs, blank gender, an included survival visit whose `plot_id`/`farmer_id`
+  matches no planting record — so AB can reconcile the ID).
 
 ## Access to Finance Data
 

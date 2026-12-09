@@ -256,3 +256,47 @@ class BuildPlantingKpisCommandTest(SimpleTestCase):
         self.assertEqual(data["plots"], 4)  # PLT004 kept despite both flags
         self.assertIn("provisional id", err)
         self.assertIn("gender not M/F", err)
+
+    def test_missing_baseline_stops(self):
+        # No --baseline and no --allow-large-change: the guard must stop
+        # the run rather than silently skip (the baseline is not reachable
+        # inside the backend container).
+        with self.assertRaisesMessage(CommandError, "no baseline given"):
+            self._run(base(), allow=False, baseline=None)
+
+    def test_blank_date_monitoring_drops_included_visit(self):
+        sheets = base()
+        header, rows, table = sheets["Survival_Visits"]
+        pad = [visit(f"P{i}", f"ABP{i}", 2, 100, 50) for i in range(10)]
+        bad = visit("VND", "AB003", 3, 100, 90)
+        bad[3] = None  # date_monitoring blank on an included visit
+        sheets["Survival_Visits"] = (header, list(rows) + pad + [bad], table)
+        data, err = self._run(sheets)
+        self.assertIn("date_monitoring", err)
+        self.assertIn("missing or not a date", err)
+        # AB001 + AB002 + 10 padded; VND dropped, not counted.
+        self.assertEqual(data["monitored_plots"], 12)
+
+    def test_non_numeric_cell_drops_row(self):
+        sheets = base()
+        header, rows, table = sheets["Plantings"]
+        pad = [
+            plant(f"PLTP{i}", f"ABP{i}", "C-2025", "M", 0.2, (0, 0, 0, 0))
+            for i in range(10)
+        ]
+        bad = plant("PLTT", "ABT", "C-2025", "M", 0.2, ("lots", 0, 0, 0))
+        sheets["Plantings"] = (header, list(rows) + pad + [bad], table)
+        data, err = self._run(sheets)
+        self.assertIn("not a number", err)
+        # 4 base + 10 padded; PLTT dropped, text never read as 0.
+        self.assertEqual(data["plots"], 14)
+
+    def test_warns_survival_visit_with_no_matching_plot(self):
+        base_data, base_err = self._run(base())
+        self.assertNotIn("no matching plot or farmer", base_err)
+        sheets = base()
+        header, rows, table = sheets["Survival_Visits"]
+        orphan = visit("VORF", "AB_UNKNOWN", 4, 100, 90)
+        sheets["Survival_Visits"] = (header, list(rows) + [orphan], table)
+        _, err = self._run(sheets)
+        self.assertIn("no matching plot or farmer", err)

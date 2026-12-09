@@ -13,7 +13,7 @@
 **Task ID**: [#66](https://github.com/akvo/african-bamboo-dashboard/issues/66) (follows [#61](https://github.com/akvo/african-bamboo-dashboard/issues/61) Planting & carbon tab)
 **Author**: Iwan Firmawan
 **Date**: 2026-12-08
-**Status**: Implemented — in review ([PR #67](https://github.com/akvo/african-bamboo-dashboard/pull/67))
+**Status**: Implemented — in review, review feedback addressed ([PR #67](https://github.com/akvo/african-bamboo-dashboard/pull/67))
 
 ---
 
@@ -104,19 +104,29 @@ same "print JSON to stdout" contract.
 ### 4.1 Invocation
 
 ```
-# Default: reads AB_Akvo_Master_Data.xlsx from STORAGE_PATH
-python manage.py build_planting_kpis > ../frontend/src/data/planting.json
+# Reads AB_Akvo_Master_Data.xlsx from STORAGE_PATH. Write to a temp file
+# and move it into place only on success, so a stopped run keeps the last
+# good planting.json (never redirect straight onto it — the shell truncates
+# it before the command runs). --baseline guards >25% KPI swings.
+cp ../frontend/src/data/planting.json storage/planting.prev.json
+python manage.py build_planting_kpis --baseline storage/planting.prev.json \
+    > /tmp/planting.json && mv /tmp/planting.json ../frontend/src/data/planting.json
 
-# Test with another file in STORAGE_PATH, or an absolute path:
+# Deliberately large change (e.g. a new cohort) — skip the swing guard:
+python manage.py build_planting_kpis --allow-large-change > /tmp/planting.json
+
+# QA with another file in STORAGE_PATH, or an absolute path:
 python manage.py build_planting_kpis --storage-file AB_test.xlsx \
-    > ../frontend/src/data/planting.json
+    --allow-large-change > /tmp/planting.json
 ```
 
 By default the command loads `AB_Akvo_Master_Data.xlsx` from `STORAGE_PATH` (where the AB
 data owner's emailed workbook is dropped). `--storage-file` names another file there, or an
-absolute path, for local QA. It opens the file once with `openpyxl` (`data_only=True`,
-already a dependency), writes the JSON to stdout, and writes the validation report to stderr
-so a redirected stdout stays pure JSON.
+absolute path, for local QA. The swing guard needs **either** `--baseline PATH` (the
+committed `planting.json`, copied into `storage/` so the container can read it) **or**
+`--allow-large-change`; without one it stops rather than publish an unchecked file. It opens
+the file once with `openpyxl` (`data_only=True`, already a dependency), writes the JSON to
+stdout, and writes the validation report to stderr so a redirected stdout stays pure JSON.
 
 ### 4.2 Reading the tables
 
@@ -153,7 +163,9 @@ made dynamic.
 - File missing or unreadable at the resolved path.
 - A required table missing, or a required KPI column header missing or renamed.
 - More than 10% of rows in any table fail row checks (a broken paste).
-- Any KPI changes more than 25% versus the committed `planting.json` (flag for a human).
+- A KPI changes more than 25% versus the `--baseline` `planting.json` (flag for a human).
+  The run also stops if neither `--baseline` nor `--allow-large-change` is given, so the
+  guard is never silently skipped.
 
 **Row-level — drop the row, name it in the report** (KPI-relevant columns only, per D1):
 
@@ -161,6 +173,10 @@ made dynamic.
 - `cohort_id` in `tblPlantings` not in `tblCohorts`.
 - Negative seedlings; `survived > planted`; `plot_size_ha` outside (0, 5]; carbon
   `value < 0`; a date in the future.
+- A non-numeric value in a numeric KPI column (e.g. text `"1,000"`), so a bad paste is
+  reported, never silently read as 0.
+- Missing or invalid `date_monitoring` on an included (`include_in_kpi = Yes`) survival
+  visit — it cannot take part in the "latest per plot" rule.
 - `include_in_kpi` not `Yes`/`No`.
 
 **Warn but keep the row:**
@@ -210,9 +226,16 @@ Verified by recomputing from the workbook on 2026-12-08:
   Millettia 26,624 / Hagenia 26,624 / Morus 74,288), hectares 169.8, plots 799, survival
   90.9%. Row checks clean: no duplicate keys, no `survived > planted`, no future dates, no
   out-of-range sizes.
-- **Only KPI that moves:** `monitored_plots` **264 → 266** — farmer IDs typed without the
-  `AB` prefix are now standardised and matched; overall rate still rounds to 90.9%.
-  **Open: confirm with AB that 266 is the figure to publish.**
+- **Only KPI that moves:** `monitored_plots` **264 → 266**. The 266 included survival
+  visits all have distinct keys (latest `date_monitoring` per `plot_id`, per `farmer_id`
+  while `plot_id` is blank). The old PR-#64 reader ran a `farmer_key()` that truncated each
+  `farmer_id` to five digits; that collapsed two of the four six-digit IDs
+  (`AB001196→AB00119`, `AB002551→AB00255`, `AB006088→AB00608`) onto other visits, under-
+  counting to 264. The workbook's `farmer_id` column is already standardised (the spec's
+  interface contract puts standardisation in the file, not the reader), so grouping on it
+  as-is — 266 — is faithful to the spec, and the further truncation was a lossy guess. The
+  four six-digit IDs are *not* silently merged; they fall out as **warnings** (below) for AB
+  to reconcile. Overall rate still rounds to 90.9%. **266 is the figure to publish.**
 - **New finding, absent from the workbook's Data_Issues tab:** 51 `tblPlantings` rows have a
   blank `gender` (50 in the 2024 cohort, 1 in 100 ha). Warn-only per D1; flag to AB.
 - **Known gaps (workbook Data_Issues, all open):** 2024 cohort has only provisional
